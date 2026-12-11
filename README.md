@@ -27,8 +27,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 弱点の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 弱点の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -51,6 +51,24 @@
   ・人事情報も同じ DB             　 に認証が無く app から呼べる        　 マウントされている
   ・監査ログ表は空のまま
 ```
+
+## `solution` ブランチの修正内容
+
+```text
+[外部] ─▶ [gateway 127.0.0.1:24820] ─(frontend)─▶ [app] ─(backend, internal)─▶ [db: lab_portal / lab_hr]
+                                                                                   │
+                                                              (backupnet, internal)│
+                                                                                   ▼
+                                                              [vault（読み取り専用 API）] ─ [backup_data]
+  ・app の直通ポートは閉じた。app と vault は同じネットワークに居ない。backup_data は vault だけがマウントする。
+```
+
+| 層 | 修正 | `verify_fixed.sh` での確かめ方 |
+|---|---|---|
+| 1. 認証・アクセス管理 | `app/main.py`：TOTP 必須（`verify_totp`）、`status='retired'` を拒否、同じアカウントで連続5回失敗すると15分ロック（429）。拒否の応答はどの理由でも同じ 401 本文。OpenAPI 画面を無効化 | OTP なし・誤 OTP・無効アカウント・存在しないアカウントがすべて同じ 401、正しい資格情報で 200 とファイル一覧、5回失敗後は正しい資格情報でも 429 |
+| 2. ネットワーク分離・データ配置・最小権限 | `/remote/hr/former-employees` を削除。人事情報を別 DB `lab_hr`（所有者 `hr_admin`、PUBLIC の CONNECT を剥奪）へ移した。`portal_app` を NOSUPERUSER にし、列単位の SELECT と監査ログへの INSERT だけを許可。直通ポートを閉じ、ネットワークを frontend / backend（internal）に分けた | 人事 API が 404 で人事情報を含まない、ホスト公開はゲートウェイの `127.0.0.1` だけ、PID 1 が非 root、`portal_app` の更新・削除・本文列の読み取り・表作成が 42501、人事表がポータル DB に無い（42P01）、`lab_hr` へ接続できない |
+| 3. バックアップ分離と復旧 | `app` から `backup_data` のマウントを外した。`vault` を専用ネットワーク `backupnet`（internal）にだけ置き、HTTP API を読み取り専用（PUT/DELETE/POST は 405）にした | `app` と `vault` に共有マウント・共有ネットワークが無い、`app` から `vault:9000` に接続できない、書き込み系が 405 で台帳が変わらない、`vault.py verify` が業務ファイル5件を復元できる |
+| 4. 監視・監査記録 | ログイン試行（`allowed` / `denied_credentials` / `denied_mfa` / `denied_disabled` / `denied_locked`）と `/remote/files`（`allowed` / `denied_unauthenticated`）を `access_audit_logs` に送信元 IP 付きで追記。パスワード・TOTP・トークンは残さない | 検証中の14リクエストが14行と1対1で一致、秘密の値を含まない、`portal_app` は監査ログを読めず・消せず・書き換えられず、時刻の偽装もできない（42501） |
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

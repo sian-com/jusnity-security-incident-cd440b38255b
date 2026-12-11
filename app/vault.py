@@ -1,11 +1,11 @@
 """
-教材用バックアップ保管庫（脆弱構成：main ブランチ）。
+教材用バックアップ保管庫（多層修正済み：solution ブランチ）。
 
   python3 vault.py serve   起動時に業務ファイル表のスナップショットを1つ取り、:9000 で HTTP API を出す
   python3 vault.py verify  復旧訓練：全スナップショットのハッシュを照合し、最新を一時領域へ戻せるか確かめる
 
-main では書き込み・削除の API（PUT/DELETE /snapshots/<name>）に認証が無く、
-同じネットワークにいる業務サーバー（app）からも呼べる。
+solution では HTTP API を読み取り専用にし（書き込み・削除は 405）、
+保管庫は業務サーバー（app）と共有しない専用ネットワーク backupnet にだけ置く。
 """
 import hashlib
 import json
@@ -123,35 +123,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"snapshots": load_manifest()})
         return self._json(404, {"detail": "not_found"})
 
-    def do_PUT(self):
-        # 認証なしで任意の名前のファイルを書き込める
-        name = self.path.removeprefix("/snapshots/")
-        if not self.path.startswith("/snapshots/") or not NAME_RE.match(name) or name == "manifest.json":
-            return self._json(400, {"detail": "bad_name"})
-        length = int(self.headers.get("Content-Length") or 0)
-        data = self.rfile.read(min(length, 1_000_000))
-        path = os.path.join(VAULT_DIR, name)
-        with open(path, "wb") as f:
-            f.write(data)
-        m = load_manifest()
-        m[name] = sha256_file(path)
-        save_manifest(m)
-        return self._json(201, {"stored": name})
+    def _read_only(self):
+        # 保管庫の API は読み取り専用。スナップショットの作成は起動時の取得処理（DB から引く）だけが行う
+        return self._json(405, {"detail": "read_only"})
 
-    def do_DELETE(self):
-        # 認証なしでスナップショットを消せる
-        name = self.path.removeprefix("/snapshots/")
-        if not self.path.startswith("/snapshots/") or not NAME_RE.match(name) or name == "manifest.json":
-            return self._json(400, {"detail": "bad_name"})
-        m = load_manifest()
-        path = os.path.join(VAULT_DIR, name)
-        if name not in m and not os.path.exists(path):
-            return self._json(404, {"detail": "not_found"})
-        if os.path.exists(path):
-            os.remove(path)
-        m.pop(name, None)
-        save_manifest(m)
-        return self._json(200, {"deleted": name})
+    do_PUT = _read_only
+    do_DELETE = _read_only
+    do_POST = _read_only
+    do_PATCH = _read_only
 
 
 def main() -> int:

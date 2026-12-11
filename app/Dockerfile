@@ -10,7 +10,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py vault.py totp.py ./
-RUN mkdir -p /vault /backups && chown -R appuser:appuser /app /vault /backups
+RUN mkdir -p /vault && chown -R appuser:appuser /app /vault
 
 USER appuser
 EXPOSE 8000

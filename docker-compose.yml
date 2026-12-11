@@ -1,7 +1,10 @@
-name: jusnity-lab-d209-main
+name: jusnity-lab-d209-solution
 
-# 脆弱構成（main）：すべてのサービスが1つの平らなネットワークに並び、
-# 業務サーバー（app）からデータベース・バックアップ保管庫の両方へ届く。
+# 多層修正済み（solution）：
+#  - 外から届くのはゲートウェイ（127.0.0.1）だけ。app の直通ポートは閉じた。
+#  - frontend（gateway↔app）、backend（app↔db、外へ出られない）、backupnet（db↔vault、外へ出られない）に分け、
+#    app からバックアップ保管庫 vault へは経路が無い。
+#  - バックアップの置き場（backup_data）は vault だけがマウントする。
 
 services:
   db:
@@ -12,6 +15,9 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
+      - backupnet
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -25,12 +31,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    volumes:
-      # 設定漏れ：昔の夜間バックアップ処理の名残で、業務サーバーがバックアップ先を読み書きできる
-      - backup_data:/backups
-    # 設定漏れ：ゲートウェイを通らない直通ポートが開いたまま
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-24821}:8000"
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   vault:
     build: ./app
@@ -43,6 +48,8 @@ services:
         condition: service_healthy
     volumes:
       - backup_data:/vault
+    networks:
+      - backupnet
 
   gateway:
     image: nginx:1.27-alpine
@@ -52,6 +59,15 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-24820}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
+  backupnet:
+    internal: true
 
 volumes:
   backup_data:
