@@ -14,11 +14,17 @@ def totp_at(secret_b32: str, for_time: float, step: int = 30, digits: int = 6) -
     return f"{code:0{digits}d}"
 
 
-def verify_totp(secret_b32: str, code: str | None, window: int = 1, step: int = 30) -> bool:
+def match_totp_step(secret_b32: str, code: str | None, window: int = 1, step: int = 30) -> int | None:
+    """一致した RFC 6238 時間ステップ番号を返す。不一致時は None。"""
     if not code or not isinstance(code, str) or len(code) != 6 or not code.isdigit():
-        return False
-    now = time.time()
+        return None
+    current_step = int(time.time() // step)
     for drift in range(-window, window + 1):
-        if hmac.compare_digest(totp_at(secret_b32, now + drift * step, step), code):
-            return True
-    return False
+        candidate_step = current_step + drift
+        if hmac.compare_digest(totp_at(secret_b32, candidate_step * step, step), code):
+            return candidate_step
+    return None
+
+
+def verify_totp(secret_b32: str, code: str | None, window: int = 1, step: int = 30) -> bool:
+    return match_totp_step(secret_b32, code, window=window, step=step) is not None

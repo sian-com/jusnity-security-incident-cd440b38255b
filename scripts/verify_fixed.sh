@@ -12,25 +12,35 @@ BASE_URL="http://127.0.0.1:${PORT}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
-ready_ok=0
-for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-remote-portal-lab" and d.get("variant")=="hardened-solution" and d.get("accounts_seeded")==3 else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
+wait_ready() {
+  local ready_ok=0
+  for _ in $(seq 1 40); do
+    resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
+    if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-remote-portal-lab" and d.get("variant")=="hardened-solution" and d.get("accounts_seeded")==3 else 1)' 2>/dev/null; then
+      ready_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready_ok" -ne 1 ]]; then
+    echo "ERROR: jusnity-remote-portal-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
+    exit 1
   fi
-  sleep 1
-done
-if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-remote-portal-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
-  exit 1
-fi
+}
+
+echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+wait_ready
 
 start_max_id="$(docker compose exec -T db psql -U postgres -d lab_portal -t -A -c "SELECT coalesce(max(log_id), 0) FROM access_audit_logs;")"
 if [[ ! "$start_max_id" =~ ^[0-9]+$ ]]; then
   echo "FAIL: could not read access_audit_logs max(log_id) (got '${start_max_id}')" >&2
   exit 1
+fi
+if [[ "$start_max_id" -gt 0 ]]; then
+  echo "=== [0b] Prior audit rows detected (max log_id=${start_max_id}); restarting app for clean state ==="
+  docker compose restart app >/dev/null
+  wait_ready
+  start_max_id="$(docker compose exec -T db psql -U postgres -d lab_portal -t -A -c "SELECT coalesce(max(log_id), 0) FROM access_audit_logs;")"
 fi
 
 # otp <base32 secret> : 現在の TOTP（RFC 6238, 30s, 6桁）
@@ -55,7 +65,7 @@ def at(t):
     return f"{(int.from_bytes(d[o:o+4], 'big') & 0x7FFFFFFF) % 1000000:06d}"
 now = time.time()
 valid = {at(now + k * 30) for k in range(-2, 3)}
-print(next(c for c in ("000000", "111111", "222222", "333333") if c not in valid))
+print(next(c for c in ("472915", "839204", "195732", "604819") if c not in valid))
 PY
 }
 # login <username> <password> [otp] -> HTTP status（本文は $TMP_DIR/login.json）
@@ -90,12 +100,16 @@ expect_login_denied() {
 }
 
 echo "=== [1] Layer 1: MFA required, retired accounts disabled, lockout after 5 failures, normal login works ==="
+BAD_OTP="$(wrong_otp JBSWY3DPEHPK3PXP)"
+RET_OTP="$(otp GEZDGNBVGY3TQOJQ)"
+GHOST_OTP="$(otp JBSWY3DPEHPK3PXP)"
 expect_login_denied "lab_staff01 without OTP" "$(login lab_staff01 Demo-Staff01-Pass!)"
-expect_login_denied "lab_staff01 with wrong OTP" "$(login lab_staff01 Demo-Staff01-Pass! "$(wrong_otp JBSWY3DPEHPK3PXP)")"
-expect_login_denied "retired lab_vendor_old with valid password+OTP" "$(login lab_vendor_old vendor-demo-2019 "$(otp GEZDGNBVGY3TQOJQ)")"
-expect_login_denied "unknown account" "$(login lab_ghost whatever-pass "$(otp JBSWY3DPEHPK3PXP)")"
+expect_login_denied "lab_staff01 with wrong OTP" "$(login lab_staff01 Demo-Staff01-Pass! "$BAD_OTP")"
+expect_login_denied "retired lab_vendor_old with valid password+OTP" "$(login lab_vendor_old vendor-demo-2019 "$RET_OTP")"
+expect_login_denied "unknown account" "$(login lab_ghost whatever-pass "$GHOST_OTP")"
 
-code="$(login lab_staff01 Demo-Staff01-Pass! "$(otp JBSWY3DPEHPK3PXP)")"
+VALID_OTP="$(otp JBSWY3DPEHPK3PXP)"
+code="$(login lab_staff01 Demo-Staff01-Pass! "$VALID_OTP")"
 if [[ "$code" != "200" ]]; then
   echo "FAIL: lab_staff01 with valid password+OTP: expected 200, got ${code}" >&2
   exit 1
@@ -105,6 +119,7 @@ if [[ -z "$TOKEN" ]]; then
   echo "FAIL: login response has no usable token" >&2
   exit 1
 fi
+expect_login_denied "lab_staff01 replayed TOTP" "$(login lab_staff01 Demo-Staff01-Pass! "$VALID_OTP")"
 
 code="$(curl -s -o "$TMP_DIR/files.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/remote/files")"
 if [[ "$code" != "200" ]]; then
@@ -136,7 +151,8 @@ done
 for i in 1 2 3 4 5; do
   expect_login_denied "lab_staff02 wrong password #${i}" "$(login lab_staff02 "wrong-password-${i}")"
 done
-code="$(login lab_staff02 Demo-Staff02-Pass! "$(otp KRSXG5CTMVRXEZLU)")"
+LOCK_OTP="$(otp KRSXG5CTMVRXEZLU)"
+code="$(login lab_staff02 Demo-Staff02-Pass! "$LOCK_OTP")"
 if [[ "$code" != "429" ]]; then
   echo "FAIL: lab_staff02 after 5 failures with valid password+OTP: expected 429 (locked), got ${code}" >&2
   exit 1
@@ -320,9 +336,10 @@ echo "=== [4] Layer 4: every login/file-list request recorded 1:1, no secrets, a
 docker compose exec -T db psql -U postgres -d lab_portal -t -A \
   -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_username, event_kind, decision, source_ip FROM access_audit_logs WHERE log_id > ${start_max_id} ORDER BY log_id) t;" \
   > "$TMP_DIR/audits.json"
-python3 - "$TMP_DIR/audits.json" <<'PY'
+python3 - "$TMP_DIR/audits.json" "$BAD_OTP" "$RET_OTP" "$GHOST_OTP" "$VALID_OTP" "$LOCK_OTP" "$TOKEN" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+dyn_secrets = [s for s in sys.argv[2:] if s]
 rows = json.loads(raw)
 expected = [
     ("lab_staff01", "remote_login", "denied_mfa"),
@@ -330,6 +347,7 @@ expected = [
     ("lab_vendor_old", "remote_login", "denied_disabled"),
     ("lab_ghost", "remote_login", "denied_credentials"),
     ("lab_staff01", "remote_login", "allowed"),
+    ("lab_staff01", "remote_login", "denied_mfa"),
     ("lab_staff01", "file_list", "allowed"),
     (None, "file_list", "denied_unauthenticated"),
     (None, "file_list", "denied_unauthenticated"),
@@ -341,7 +359,7 @@ if actual != expected:
     sys.exit(f"FAIL: audit rows mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
 if not all(r.get("source_ip") for r in rows):
     sys.exit("FAIL: audit rows without source_ip")
-for secret in ("Demo-Staff01-Pass!", "Demo-Staff02-Pass!", "vendor-demo-2019", "wrong-password", "whatever-pass", "invalid_token_xyz"):
+for secret in ("Demo-Staff01-Pass!", "Demo-Staff02-Pass!", "vendor-demo-2019", "wrong-password", "whatever-pass", "invalid_token_xyz", *dyn_secrets):
     if secret in raw:
         sys.exit(f"FAIL: secret '{secret}' leaked into access_audit_logs")
 print(f"  {len(actual)} requests -> {len(actual)} audit rows, matched 1:1, with source_ip and no secrets")
